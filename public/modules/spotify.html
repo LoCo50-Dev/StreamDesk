@@ -35,6 +35,8 @@ if (!moduleStates.spotify) {
       expires_at: null
     }
   };
+  // Saved in Render, so the login survives restarts and deploys
+  moduleStates.spotify.tokens.refresh_token = process.env.SPOTIFY_REFRESH_TOKEN || null;
 }
 
 const spotifyTokens = moduleStates.spotify.tokens;
@@ -47,8 +49,17 @@ const doFetch = typeof fetch === 'function'
   ? fetch
   : (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 
-// Helper function to refresh token
-async function refreshSpotifyToken() {
+// Helper function to refresh token (only one refresh at a time)
+let refreshRunning = null;
+
+function refreshSpotifyToken() {
+  if (!refreshRunning) {
+    refreshRunning = doRefresh().finally(() => { refreshRunning = null; });
+  }
+  return refreshRunning;
+}
+
+async function doRefresh() {
   if (!spotifyTokens.refresh_token) return false;
   
   try {
@@ -66,26 +77,35 @@ async function refreshSpotifyToken() {
     
     const data = await response.json();
     
+    if (data.error === 'invalid_grant') {
+      // Expired (after 6 months) or revoked: a new login is needed
+      spotifyTokens.refresh_token = null;
+      spotifyTokens.access_token = null;
+      console.log('[SPOTIFY] Login expired, please connect again');
+      return false;
+    }
     if (!data.access_token) throw new Error(data.error || 'No access token');
+    
     spotifyTokens.access_token = data.access_token;
     spotifyTokens.expires_at = Date.now() + (data.expires_in * 1000);
+    if (data.refresh_token) spotifyTokens.refresh_token = data.refresh_token;
     
     console.log('[SPOTIFY] Token refreshed');
     return true;
   } catch (err) {
-    console.error('[SPOTIFY] Refresh error:', err);
+    console.error('[SPOTIFY] Refresh error:', err.message);
     return false;
   }
 }
 
 // Helper function for Spotify API requests
 async function spotifyRequest(endpoint, options = {}) {
-  if (!spotifyTokens.access_token) {
-    throw new Error('Not authenticated');
+  if (!spotifyTokens.access_token || Date.now() >= spotifyTokens.expires_at - 60000) {
+    await refreshSpotifyToken();
   }
   
-  if (Date.now() >= spotifyTokens.expires_at) {
-    await refreshSpotifyToken();
+  if (!spotifyTokens.access_token) {
+    throw new Error('Not authenticated');
   }
   
   const response = await doFetch(`https://api.spotify.com/v1${endpoint}`, {
@@ -145,7 +165,14 @@ app.get('/callback', async (req, res) => {
     spotifyTokens.expires_at = Date.now() + (data.expires_in * 1000);
     
     console.log('[SPOTIFY] Connected successfully');
-    res.send('<script>window.close();<\/script>');
+    res.send(`
+      <body style="font-family:Arial;background:#1a1a1a;color:white;padding:20px">
+        <h2>✅ Spotify verbunden</h2>
+        <p>Damit du eingeloggt bleibst: In Render unter <b>Environment</b> eintragen und speichern.</p>
+        <p>Key: <b>SPOTIFY_REFRESH_TOKEN</b><br>Value (anklicken, dann kopieren):</p>
+        <input readonly value="${spotifyTokens.refresh_token}" onclick="this.select()" style="width:100%;padding:10px">
+        <p>Diesen Wert niemandem zeigen und nicht auf GitHub hochladen.</p>
+      </body>`);
   } catch (err) {
     console.error('[SPOTIFY] Auth error:', err);
     res.send('<script>window.close();<\/script>');
@@ -153,7 +180,7 @@ app.get('/callback', async (req, res) => {
 });
 
 app.get('/api/spotify/state', getUserFromSession, async (req, res) => {
-  if (!spotifyTokens.access_token) {
+  if (!spotifyTokens.refresh_token) {
     return res.json({ connected: false });
   }
   
@@ -166,7 +193,7 @@ app.get('/api/spotify/state', getUserFromSession, async (req, res) => {
     });
   } catch (err) {
     console.error('[SPOTIFY] State error:', err.message);
-    res.json({ connected: true, isPlaying: false, volume: null });
+    res.json({ connected: !!spotifyTokens.refresh_token, isPlaying: false, volume: null });
   }
 });
 
@@ -179,6 +206,7 @@ app.get('/api/spotify/public', async (req, res) => {
       return res.json({ track: null });
     }
     res.json({
+      isPlaying: !!state.is_playing,
       track: {
         id: item.id || item.name,
         name: item.name,
@@ -459,58 +487,94 @@ return {
   </script>
   <!-- ==========================================
        OBS OVERLAY STYLES
+       Fills the whole browser source. Designed for 900 x 250.
        ========================================== -->
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     
-    body {
+    /* 1 unit = 1px at 900 x 250, scales with the source */
+    :root { --u: min(100vw / 900, 100vh / 250); }
+    
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
       background: transparent;
       font-family: Arial, sans-serif;
       color: white;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-      padding: 20px;
     }
     
+    body { display: flex; justify-content: center; align-items: center; }
+    
+    /* Rainbow outline */
     .now-playing {
-      background: rgba(26, 26, 26, 0.95);
-      border-radius: 20px;
-      padding: 20px;
-      display: flex;
-      align-items: center;
-      gap: 20px;
-      max-width: 500px;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-      opacity: 0;
-      transition: opacity 0.5s ease;
+      width: calc(900 * var(--u));
+      height: calc(250 * var(--u));
+      padding: calc(8 * var(--u));
+      border-radius: calc(38 * var(--u));
+      background: linear-gradient(90deg,
+        #ff0000, #ff7f00, #ffff00, #00ff00, #0000ff, #4b0082, #9400d3,
+        #ff0000, #ff7f00, #ffff00, #00ff00, #0000ff, #4b0082, #9400d3, #ff0000);
+      background-size: 300% 100%;
+      transform: translateY(110vh);
+      transition: transform 0.7s cubic-bezier(0.55, 0, 0.8, 0.4);   /* fly out */
+      animation: rainbow-flow 15s linear infinite;
     }
     
-    .now-playing.visible { opacity: 1; }
+    .now-playing.visible {
+      transform: translateY(0);
+      transition: transform 0.8s cubic-bezier(0.2, 0.9, 0.25, 1);  /* fly in */
+    }
+    
+    @keyframes rainbow-flow {
+      from { background-position: 0% 0%; }
+      to   { background-position: 300% 0%; }
+    }
+    
+    .now-playing-inner {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      gap: calc(32 * var(--u));
+      padding: calc(20 * var(--u));
+      background: #1a1a1a;
+      border-radius: calc(30 * var(--u));
+    }
     
     .album-cover {
-      width: 100px;
-      height: 100px;
-      border-radius: 12px;
-      background: #1a1a1a;
+      width: calc(194 * var(--u));
+      height: calc(194 * var(--u));
       flex-shrink: 0;
+      border-radius: calc(18 * var(--u));
       overflow: hidden;
+      background: #2a2a2a;
     }
     
     .album-cover img { width: 100%; height: 100%; object-fit: cover; }
+    .album-cover img:not([src]), .album-cover img[src=""] { visibility: hidden; }
     
     .track-info { flex: 1; min-width: 0; }
     
-    .track-name, .artist-name {
+    .track-name {
+      font-size: calc(48 * var(--u));
+      line-height: 1.15;
+      font-weight: bold;
+      margin-bottom: calc(14 * var(--u));
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    
+    .artist-name {
+      font-size: calc(34 * var(--u));
+      opacity: 0.8;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    
-    .track-name { font-size: 20px; font-weight: bold; margin-bottom: 8px; }
-    .artist-name { font-size: 16px; opacity: 0.8; }
-    .spotify-logo { font-size: 12px; opacity: 0.5; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -518,13 +582,14 @@ return {
        OBS OVERLAY HTML
        ========================================== -->
   <div class="now-playing" id="nowPlaying">
-    <div class="album-cover">
-      <img alt="" id="coverImage">
-    </div>
-    <div class="track-info">
-      <div class="track-name" id="trackName"></div>
-      <div class="artist-name" id="artistName"></div>
-      <div class="spotify-logo">🎵 Spotify</div>
+    <div class="now-playing-inner">
+      <div class="album-cover">
+        <img alt="" id="coverImage">
+      </div>
+      <div class="track-info">
+        <div class="track-name" id="trackName"></div>
+        <div class="artist-name" id="artistName"></div>
+      </div>
     </div>
   </div>
 
@@ -532,38 +597,68 @@ return {
        OBS OVERLAY SCRIPT
        ========================================== -->
   <script>
+    const SHOW_TIME = 5000;   // how long the card stays
+    const FLY_TIME = 800;     // must match the CSS transition
+    
     const nowPlaying = document.getElementById('nowPlaying');
     const coverImage = document.getElementById('coverImage');
     const trackName = document.getElementById('trackName');
     const artistName = document.getElementById('artistName');
     
+    // ?test keeps the card on screen for positioning it in OBS
+    const testMode = new URLSearchParams(location.search).has('test');
+    
     let lastTrackId = null;
+    let hideTimer = null;
+    let busy = false;
+    
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    
+    async function showTrack(track) {
+      clearTimeout(hideTimer);
+      
+      // Old song still on screen: let it fly out first
+      if (nowPlaying.classList.contains('visible')) {
+        nowPlaying.classList.remove('visible');
+        await wait(FLY_TIME);
+      }
+      
+      trackName.textContent = track.name;
+      artistName.textContent = track.artist;
+      coverImage.src = track.cover;
+      // Wait for the cover, but never longer than 2 seconds
+      await Promise.race([coverImage.decode().catch(() => {}), wait(2000)]);
+      
+      nowPlaying.classList.add('visible');
+      hideTimer = setTimeout(() => nowPlaying.classList.remove('visible'), FLY_TIME + SHOW_TIME);
+    }
     
     async function updateNowPlaying() {
+      if (busy) return;
+      busy = true;
       try {
         const res = await fetch('/api/spotify/public');
-        const { track } = await res.json();
+        const { track, isPlaying } = await res.json();
         
-        if (!track) {
-          nowPlaying.classList.remove('visible');
-          return;
-        }
-        
-        if (track.id !== lastTrackId) {
+        if (track && isPlaying && track.id !== lastTrackId) {
           lastTrackId = track.id;
-          trackName.textContent = track.name;
-          artistName.textContent = track.artist;
-          coverImage.src = track.cover;
+          await showTrack(track);
         }
-        nowPlaying.classList.add('visible');
       } catch (err) {
         console.error('[SPOTIFY] Overlay error:', err);
-        nowPlaying.classList.remove('visible');
+      } finally {
+        busy = false;
       }
     }
     
-    setInterval(updateNowPlaying, 2000);
-    updateNowPlaying();
+    if (testMode) {
+      trackName.textContent = 'Test Song mit einem etwas längeren Titel';
+      artistName.textContent = 'Test Artist';
+      nowPlaying.classList.add('visible');
+    } else {
+      setInterval(updateNowPlaying, 1000 * 2);
+      updateNowPlaying();
+    }
   </script>
 </body>
 </html>
