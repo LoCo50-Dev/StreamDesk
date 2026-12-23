@@ -129,6 +129,14 @@ async function spotifyRequest(endpoint, options = {}) {
   }
 }
 
+// Volume presets
+const NORMAL_VOLUME = 10;
+const BANGER_VOLUME = 80;
+let banger = null;  // { id, progress } of the one song that may be loud
+let bangerBusy = false;
+
+const setVolume = v => spotifyRequest(`/me/player/volume?volume_percent=${v}`, { method: 'PUT' });
+
 // Used by the timer: 100% while a break runs, afterwards back to the old volume
 let boosted = false;
 let previousVolume = null;
@@ -144,9 +152,11 @@ moduleStates.spotify.setBoost = async (wanted) => {
     if (wanted) {
       const state = await spotifyRequest('/me/player');
       if (!state?.device) throw new Error('No active Spotify device');
-      previousVolume = state.device.volume_percent;
+      // A break during a banger song returns to normal, not to banger volume
+      previousVolume = banger ? NORMAL_VOLUME : state.device.volume_percent;
+      banger = null;
       await spotifyRequest('/me/player/volume?volume_percent=100', { method: 'PUT' });
-    } else if (previousVolume != null) {
+    } else if (previousVolume != null && !banger) {
       await spotifyRequest(`/me/player/volume?volume_percent=${previousVolume}`, { method: 'PUT' });
     }
     boosted = wanted;
@@ -159,7 +169,60 @@ moduleStates.spotify.setBoost = async (wanted) => {
   }
 };
 
+// Watch the banger song and turn down again as soon as another one starts
+setInterval(async () => {
+  if (!banger || bangerBusy) return;
+  bangerBusy = true;
+  const watched = banger;
+  
+  try {
+    const state = await spotifyRequest('/me/player');
+    const item = state?.item;
+    if (!item || banger !== watched) return;
+    
+    const progress = state.progress_ms;
+    // Same song on repeat counts as a new one
+    const restarted = progress < 5000 && watched.progress > item.duration_ms - 5000;
+    
+    if (item.id !== watched.id || restarted) {
+      await setVolume(boosted ? 100 : NORMAL_VOLUME);
+      banger = null;
+      console.log('[SPOTIFY] Banger over');
+    } else {
+      watched.progress = progress;
+    }
+  } catch (err) {
+    console.error('[SPOTIFY] Banger error:', err.message);
+  } finally {
+    bangerBusy = false;
+  }
+}, 1000);
+
 // Routes
+app.post('/api/spotify/preset', getUserFromSession, async (req, res) => {
+  const { preset } = req.body;
+  if (preset !== 'normal' && preset !== 'banger') {
+    return res.status(400).json({ error: 'Unknown preset' });
+  }
+  
+  try {
+    if (preset === 'banger') {
+      const state = await spotifyRequest('/me/player');
+      if (!state?.item) throw new Error('No song playing');
+      await setVolume(BANGER_VOLUME);
+      banger = { id: state.item.id, progress: state.progress_ms };
+    } else {
+      await setVolume(NORMAL_VOLUME);
+      banger = null;
+    }
+    previousVolume = NORMAL_VOLUME;  // where a running break returns to
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[SPOTIFY] Preset error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/spotify/login', (req, res) => {
   const scopes = 'user-read-playback-state user-modify-playback-state';
   const authUrl = `https://accounts.spotify.com/authorize?response_type=code&client_id=${SPOTIFY_CLIENT_ID}&scope=${encodeURIComponent(scopes)}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}`;
@@ -218,6 +281,7 @@ app.get('/api/spotify/state', getUserFromSession, async (req, res) => {
     const state = await spotifyRequest('/me/player');
     res.json({
       connected: true,
+      banger: !!banger,
       isPlaying: state ? state.is_playing : false,
       volume: state?.device?.volume_percent ?? null
     });
@@ -245,6 +309,7 @@ async function applySafeVolume(state) {
       await spotifyRequest(`/me/player/volume?volume_percent=${SAFE_VOLUME}`, { method: 'PUT' });
       console.log(`[SPOTIFY] Stream software detected, volume set to ${SAFE_VOLUME}%`);
     }
+    banger = null;
     lowerPending = false;
   } catch (err) {
     console.error('[SPOTIFY] Safety volume error:', err.message);
@@ -310,6 +375,7 @@ app.post('/api/spotify/skip', getUserFromSession, async (req, res) => {
 
 app.post('/api/spotify/volume', getUserFromSession, async (req, res) => {
   const { volume } = req.body;
+  banger = null;
   
   try {
     await spotifyRequest(`/me/player/volume?volume_percent=${volume}`, { method: 'PUT' });
@@ -436,6 +502,37 @@ container.innerHTML = `
       background: #e68900;
     }
     
+    .spotify-divider {
+      border: none;
+      border-top: 1px solid #3a3a3a;
+      margin: 15px 0;
+    }
+    
+    .spotify-presets {
+      display: flex;
+      gap: 10px;
+    }
+    
+    .spotify-preset {
+      flex: 1;
+      padding: 10px;
+      border: 2px solid #3a3a3a;
+      border-radius: 20px;
+      background: #2a2a2a;
+      color: white;
+      font-size: 13px;
+      font-weight: bold;
+      cursor: pointer;
+      transition: all 0.3s;
+    }
+    
+    .spotify-preset:hover { border-color: #1DB954; }
+    
+    .spotify-preset.active {
+      border-color: #FF5722;
+      background: #FF5722;
+    }
+    
     .hidden {
       display: none !important;
     }
@@ -455,6 +552,13 @@ container.innerHTML = `
       <button class="spotify-btn-music spotify-btn-pause paused" id="spotify-play-pause-btn">❚❚</button>
       <button class="spotify-btn-music spotify-btn-skip" id="spotify-skip-btn">⏭</button>
     </div>
+    
+    <hr class="spotify-divider">
+    
+    <div class="spotify-presets">
+      <button class="spotify-preset" id="spotify-normal-btn">🎧 Normal 10%</button>
+      <button class="spotify-preset" id="spotify-banger-btn">🔥 Banger 80%</button>
+    </div>
   </div>
 `;
 
@@ -465,6 +569,9 @@ const volumeSlider = document.getElementById('spotify-volume-slider');
 const volumeValue = document.getElementById('spotify-volume-value');
 const playPauseBtn = document.getElementById('spotify-play-pause-btn');
 const skipBtn = document.getElementById('spotify-skip-btn');
+
+const normalBtn = document.getElementById('spotify-normal-btn');
+const bangerBtn = document.getElementById('spotify-banger-btn');
 
 // Read status and sync the UI (also detects a finished login)
 async function updateSpotifyStatus() {
@@ -477,6 +584,7 @@ async function updateSpotifyStatus() {
     controlsDiv.classList.toggle('hidden', !spotifyConnected);
     
     const playing = spotifyConnected && !!data.isPlaying;
+    bangerBtn.classList.toggle('active', !!data.banger);
     panel.style.borderColor = playing ? moduleConfig.activeColor : moduleConfig.borderColor;
     playPauseBtn.classList.toggle('playing', playing);
     playPauseBtn.classList.toggle('paused', !playing);
@@ -533,6 +641,22 @@ skipBtn.addEventListener('click', async () => {
     console.error('[SPOTIFY] Skip error:', err);
   }
 });
+
+async function usePreset(preset) {
+  try {
+    await fetch(`${apiUrl}/api/spotify/preset`, {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify({ preset })
+    });
+    setTimeout(updateSpotifyStatus, 300);
+  } catch (err) {
+    console.error('[SPOTIFY] Preset error:', err);
+  }
+}
+
+normalBtn.addEventListener('click', () => usePreset('normal'));
+bangerBtn.addEventListener('click', () => usePreset('banger'));
 
 // Initialize
 updateSpotifyStatus();
