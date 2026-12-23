@@ -129,6 +129,36 @@ async function spotifyRequest(endpoint, options = {}) {
   }
 }
 
+// Used by the timer: 100% while a break runs, afterwards back to the old volume
+let boosted = false;
+let previousVolume = null;
+let boostBusy = false;
+let retryAfter = 0;
+
+moduleStates.spotify.setBoost = async (wanted) => {
+  if (wanted === boosted || boostBusy || Date.now() < retryAfter) return;
+  if (!spotifyTokens.refresh_token) return;
+  boostBusy = true;
+  
+  try {
+    if (wanted) {
+      const state = await spotifyRequest('/me/player');
+      if (!state?.device) throw new Error('No active Spotify device');
+      previousVolume = state.device.volume_percent;
+      await spotifyRequest('/me/player/volume?volume_percent=100', { method: 'PUT' });
+    } else if (previousVolume != null) {
+      await spotifyRequest(`/me/player/volume?volume_percent=${previousVolume}`, { method: 'PUT' });
+    }
+    boosted = wanted;
+    console.log(`[SPOTIFY] Break volume ${wanted ? 'on (100%)' : 'off (' + previousVolume + '%)'}`);
+  } catch (err) {
+    retryAfter = Date.now() + 5000;
+    console.error('[SPOTIFY] Break volume error:', err.message);
+  } finally {
+    boostBusy = false;
+  }
+};
+
 // Routes
 app.get('/spotify/login', (req, res) => {
   const scopes = 'user-read-playback-state user-modify-playback-state';
@@ -197,10 +227,42 @@ app.get('/api/spotify/state', getUserFromSession, async (req, res) => {
   }
 });
 
+// Safety volume: turn Spotify down when the stream software opens or goes live
+const SAFE_VOLUME = 10;
+const OBS_GONE_AFTER = 5 * 60 * 1000;  // quiet this long = software was closed
+let lastObsSeen = 0;
+let lowerPending = false;
+
+async function applySafeVolume(state) {
+  // Stays pending until a Spotify device is active
+  if (!lowerPending || !state?.device || boostBusy) return;
+  
+  try {
+    if (boosted) {
+      // A break is running: stay loud now, but return to the safe volume
+      previousVolume = Math.min(previousVolume, SAFE_VOLUME);
+    } else if (state.device.volume_percent > SAFE_VOLUME) {
+      await spotifyRequest(`/me/player/volume?volume_percent=${SAFE_VOLUME}`, { method: 'PUT' });
+      console.log(`[SPOTIFY] Stream software detected, volume set to ${SAFE_VOLUME}%`);
+    }
+    lowerPending = false;
+  } catch (err) {
+    console.error('[SPOTIFY] Safety volume error:', err.message);
+  }
+}
+
 // Public: current track for the OBS overlay
 app.get('/api/spotify/public', async (req, res) => {
+  if (req.query.obs) {
+    if (req.query.obs === 'live' || Date.now() - lastObsSeen > OBS_GONE_AFTER) {
+      lowerPending = true;
+    }
+    lastObsSeen = Date.now();
+  }
+  
   try {
     const state = await spotifyRequest('/me/player');
+    await applySafeVolume(state);
     const item = state?.item;
     if (!item) {
       return res.json({ track: null });
@@ -608,6 +670,11 @@ return {
     // ?test keeps the card on screen for positioning it in OBS
     const testMode = new URLSearchParams(location.search).has('test');
     
+    // True inside OBS and Streamlabs, false in a normal browser
+    const inStreamSoftware = !!window.obsstudio || navigator.userAgent.includes('OBS/');
+    let wentLive = false;
+    window.addEventListener('obsStreamingStarted', () => { wentLive = true; });
+    
     let lastTrackId = null;
     let hideTimer = null;
     let busy = false;
@@ -637,7 +704,9 @@ return {
       if (busy) return;
       busy = true;
       try {
-        const res = await fetch('/api/spotify/public');
+        const obs = inStreamSoftware ? (wentLive ? 'live' : '1') : '';
+        wentLive = false;
+        const res = await fetch('/api/spotify/public' + (obs ? '?obs=' + obs : ''));
         const { track, isPlaying } = await res.json();
         
         if (track && isPlaying && track.id !== lastTrackId) {
