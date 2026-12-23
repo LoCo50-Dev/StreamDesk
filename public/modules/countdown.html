@@ -249,7 +249,6 @@ app.post('/api/timer/language', getUserFromSession, (req, res) => {
        ========================================== -->
   <script type="text/x-controller-module">
 let timerInterval = null;
-let currentLanguage = 'de';
 let isUpdating = false;
 let spotifyModuleAvailable = false;
 
@@ -403,57 +402,10 @@ container.innerHTML = `
       background: #da190b;
     }
     
-    .timer-language-buttons {
-      display: flex;
-      gap: 10px;
-      margin-bottom: 15px;
-    }
-    
-    .timer-btn-language {
-      flex: 1;
-      padding: 0;
-      border: 2px solid #3a3a3a;
-      border-radius: 8px;
-      cursor: pointer;
-      background: #1a1a1a;
-      transition: all 0.3s;
-      overflow: hidden;
-      height: 60px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    
-    .timer-btn-language.active {
-      border-color: #FF9800;
-      background: #2a2a2a;
-      box-shadow: 0 0 10px rgba(255, 152, 0, 0.3);
-    }
-    
-    .timer-btn-language:hover {
-      background: #2a2a2a;
-    }
-    
-    .timer-flag-img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      display: block;
-    }
-    
     .hidden {
       display: none !important;
     }
   </style>
-  
-  <div class="timer-language-buttons">
-    <button class="timer-btn-language active" id="timer-btn-german" data-lang="de">
-      <img src="/assets/de.webp" alt="Deutsch" class="timer-flag-img">
-    </button>
-    <button class="timer-btn-language" id="timer-btn-english" data-lang="en">
-      <img src="/assets/en.webp" alt="English" class="timer-flag-img">
-    </button>
-  </div>
   
   <div class="timer-preview">
     <div class="timer-preview-time" id="timer-preview-time">00:00</div>
@@ -484,8 +436,6 @@ const timeInput = document.getElementById('timer-time-input');
 const startBtn = document.getElementById('timer-start-btn');
 const pauseBtn = document.getElementById('timer-pause-btn');
 const resetBtn = document.getElementById('timer-reset-btn');
-const btnGerman = document.getElementById('timer-btn-german');
-const btnEnglish = document.getElementById('timer-btn-english');
 
 const musicToggle = document.getElementById('timer-music-toggle');
 
@@ -552,14 +502,6 @@ async function updateTimerUI() {
     
     showMusicLink(timer.musicLinked !== false);
     
-    // Update language buttons
-    if (timer.language === 'de') {
-      btnGerman.classList.add('active');
-      btnEnglish.classList.remove('active');
-    } else {
-      btnEnglish.classList.add('active');
-      btnGerman.classList.remove('active');
-    }
   } catch (err) {
     console.error('[TIMER] Update error:', err);
   }
@@ -621,38 +563,6 @@ resetBtn.addEventListener('click', async () => {
     console.error('[TIMER] Reset error:', err);
   } finally {
     isUpdating = false;
-  }
-});
-
-btnGerman.addEventListener('click', async () => {
-  currentLanguage = 'de';
-  btnGerman.classList.add('active');
-  btnEnglish.classList.remove('active');
-  
-  try {
-    await fetch(`${apiUrl}/api/timer/language`, {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({ language: 'de' })
-    });
-  } catch (err) {
-    console.error('[TIMER] Language change error:', err);
-  }
-});
-
-btnEnglish.addEventListener('click', async () => {
-  currentLanguage = 'en';
-  btnEnglish.classList.add('active');
-  btnGerman.classList.remove('active');
-  
-  try {
-    await fetch(`${apiUrl}/api/timer/language`, {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({ language: 'en' })
-    });
-  } catch (err) {
-    console.error('[TIMER] Language change error:', err);
   }
 });
 
