@@ -137,6 +137,45 @@ let bangerBusy = false;
 
 const setVolume = v => spotifyRequest(`/me/player/volume?volume_percent=${v}`, { method: 'PUT' });
 
+// Smooth volume changes
+const FADE_MS = 5000;       // length of every fade
+const CROSSFADE_MS = 5000;  // same value as the crossfade in your Spotify settings
+let fadeId = 0;
+let fadeTarget = null;      // set while a fade is running
+
+function cancelFade() {
+  fadeId++;
+  fadeTarget = null;
+}
+
+// Resolves once the fade has started, the steps then run in the background
+async function fadeTo(target) {
+  const state = await spotifyRequest('/me/player');
+  if (!state?.device) throw new Error('No active Spotify device');
+  
+  cancelFade();
+  const myFade = fadeId;
+  const from = state.device.volume_percent;
+  const start = Date.now();
+  let last = from;
+  fadeTarget = target;
+  
+  (async () => {
+    while (myFade === fadeId && last !== target) {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      if (myFade !== fadeId) return;
+      const t = Math.min((Date.now() - start) / FADE_MS, 1);
+      const volume = Math.round(from + (target - from) * t);
+      if (volume !== last) await setVolume(volume);
+      last = volume;
+    }
+    if (myFade === fadeId) fadeTarget = null;
+  })().catch(err => {
+    if (myFade === fadeId) fadeTarget = null;
+    console.error('[SPOTIFY] Fade error:', err.message);
+  });
+}
+
 // Used by the timer: 100% while a break runs, afterwards back to the old volume
 let boosted = false;
 let previousVolume = null;
@@ -153,11 +192,11 @@ moduleStates.spotify.setBoost = async (wanted) => {
       const state = await spotifyRequest('/me/player');
       if (!state?.device) throw new Error('No active Spotify device');
       // A break during a banger song returns to normal, not to banger volume
-      previousVolume = banger ? NORMAL_VOLUME : state.device.volume_percent;
+      previousVolume = banger ? NORMAL_VOLUME : (fadeTarget ?? state.device.volume_percent);
       banger = null;
-      await spotifyRequest('/me/player/volume?volume_percent=100', { method: 'PUT' });
+      await fadeTo(100);
     } else if (previousVolume != null && !banger) {
-      await spotifyRequest(`/me/player/volume?volume_percent=${previousVolume}`, { method: 'PUT' });
+      await fadeTo(previousVolume);
     }
     boosted = wanted;
     console.log(`[SPOTIFY] Break volume ${wanted ? 'on (100%)' : 'off (' + previousVolume + '%)'}`);
@@ -180,16 +219,13 @@ setInterval(async () => {
     const item = state?.item;
     if (!item || banger !== watched) return;
     
-    const progress = state.progress_ms;
-    // Same song on repeat counts as a new one
-    const restarted = progress < 5000 && watched.progress > item.duration_ms - 5000;
+    const timeLeft = item.duration_ms - state.progress_ms;
+    const nextIsBlending = watched.watchEnd && timeLeft <= CROSSFADE_MS;
     
-    if (item.id !== watched.id || restarted) {
-      await setVolume(boosted ? 100 : NORMAL_VOLUME);
+    if (item.id !== watched.id || nextIsBlending) {
+      await fadeTo(boosted ? 100 : NORMAL_VOLUME);
       banger = null;
-      console.log('[SPOTIFY] Banger over');
-    } else {
-      watched.progress = progress;
+      console.log('[SPOTIFY] Banger over, fading down');
     }
   } catch (err) {
     console.error('[SPOTIFY] Banger error:', err.message);
@@ -209,10 +245,12 @@ app.post('/api/spotify/preset', getUserFromSession, async (req, res) => {
     if (preset === 'banger') {
       const state = await spotifyRequest('/me/player');
       if (!state?.item) throw new Error('No song playing');
-      await setVolume(BANGER_VOLUME);
-      banger = { id: state.item.id, progress: state.progress_ms };
+      await fadeTo(BANGER_VOLUME);
+      // Pressed in the last seconds: only react to the actual song change
+      const timeLeft = state.item.duration_ms - state.progress_ms;
+      banger = { id: state.item.id, watchEnd: timeLeft > CROSSFADE_MS + 2000 };
     } else {
-      await setVolume(NORMAL_VOLUME);
+      await fadeTo(NORMAL_VOLUME);
       banger = null;
     }
     previousVolume = NORMAL_VOLUME;  // where a running break returns to
@@ -305,7 +343,8 @@ async function applySafeVolume(state) {
     if (boosted) {
       // A break is running: stay loud now, but return to the safe volume
       previousVolume = Math.min(previousVolume, SAFE_VOLUME);
-    } else if (state.device.volume_percent > SAFE_VOLUME) {
+    } else if (fadeTarget !== null || state.device.volume_percent > SAFE_VOLUME) {
+      cancelFade();
       await spotifyRequest(`/me/player/volume?volume_percent=${SAFE_VOLUME}`, { method: 'PUT' });
       console.log(`[SPOTIFY] Stream software detected, volume set to ${SAFE_VOLUME}%`);
     }
@@ -376,6 +415,7 @@ app.post('/api/spotify/skip', getUserFromSession, async (req, res) => {
 app.post('/api/spotify/volume', getUserFromSession, async (req, res) => {
   const { volume } = req.body;
   banger = null;
+  cancelFade();
   
   try {
     await spotifyRequest(`/me/player/volume?volume_percent=${volume}`, { method: 'PUT' });
